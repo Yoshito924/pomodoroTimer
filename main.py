@@ -31,6 +31,10 @@ class PomodoroTimer:
         self.break_seconds = self.config["timer"]["break_time"] * 60
         self.current_timer = "work"
         
+        # カウントダウンの予約（常に最大1本）
+        self._countdown_after_id = None
+        self._countdown_generation = 0
+        
         # ログディレクトリを作成
         Path("log").mkdir(exist_ok=True)
         
@@ -170,6 +174,7 @@ class PomodoroTimer:
                     "中断時刻",
                     "状態",
                     "カウント",
+                    "完了数",
                 ])
     
     def toggle_timer(self):
@@ -183,13 +188,14 @@ class PomodoroTimer:
             self.start_time = datetime.now()
             self.log_pomodoro(start_time=self.start_time)
             
-            self.countdown(
+            self._start_countdown(
                 self.work_seconds
                 if self.current_timer == "work"
                 else self.break_seconds
             )
         else:
             self.timer_running = False
+            self._cancel_countdown()
             self.start_button.config(text="開始")
             
             # タイマー中断時刻を記録
@@ -199,6 +205,7 @@ class PomodoroTimer:
     def reset_timer(self):
         """タイマーをリセット"""
         self.timer_running = False
+        self._cancel_countdown()
         self.start_button.config(text="開始")
         self.current_timer = "work"
         self.work_seconds = self.config["timer"]["work_time"] * 60
@@ -217,10 +224,13 @@ class PomodoroTimer:
         
         total_work_seconds = self.config["timer"]["work_time"] * 60
         remaining_seconds = timer_seconds % total_work_seconds
-        interval = total_work_seconds // self.config["timer"]["reminder_interval"]
+        reminder_count = self.config["timer"]["reminder_interval"]
         
-        # 各間隔の時点で音を鳴らす
-        reminder_points = [interval * i for i in range(1, self.config["timer"]["reminder_interval"])]
+        # 作業時間を「回数 + 1」等分し、開始・終了を除いた内側の各地点で音を鳴らす
+        reminder_points = {
+            total_work_seconds * i // (reminder_count + 1)
+            for i in range(1, reminder_count + 1)
+        }
         return remaining_seconds in reminder_points
     
     def _switch_timer(self):
@@ -250,11 +260,28 @@ class PomodoroTimer:
         self.update_timer_color()
         
         # 次のタイマーを開始
-        self.countdown(next_seconds)
+        self._start_countdown(next_seconds)
     
-    def countdown(self, timer_seconds):
+    def _cancel_countdown(self):
+        """予約済みのカウントダウンを取り消す"""
+        # 取り消しと行き違いで実行された古い予約も、世代の不一致で無視される
+        self._countdown_generation += 1
+        if self._countdown_after_id is not None:
+            self.master.after_cancel(self._countdown_after_id)
+            self._countdown_after_id = None
+    
+    def _start_countdown(self, timer_seconds):
+        """以前の予約を取り消してからカウントダウンを開始"""
+        self._cancel_countdown()
+        self.countdown(timer_seconds, self._countdown_generation)
+    
+    def countdown(self, timer_seconds, generation):
         """カウントダウンを実行"""
-        if timer_seconds > 0 and self.timer_running:
+        if not self.timer_running or generation != self._countdown_generation:
+            return
+        
+        self._countdown_after_id = None
+        if timer_seconds > 0:
             minutes, seconds = divmod(timer_seconds, 60)
             self.update_timer_label(minutes, seconds)
             
@@ -265,9 +292,11 @@ class PomodoroTimer:
             else:
                 self.break_seconds = timer_seconds - 1
                 
-            self.master.after(1000, self.countdown, timer_seconds - 1)
+            self._countdown_after_id = self.master.after(
+                1000, self.countdown, timer_seconds - 1, generation
+            )
             
-        elif timer_seconds == 0:
+        else:
             self._switch_timer()
     
     def update_timer_label(self, total_seconds, seconds=None):
@@ -330,6 +359,7 @@ class PomodoroTimer:
                 self.work_count = new_count + 1
                 self.break_count = new_count + 1
                 self.update_pomodoro_label()
+                self.log_pomodoro(count_edit_time=datetime.now())
                 dialog.destroy()
                 
             except ValueError as e:
@@ -359,6 +389,7 @@ class PomodoroTimer:
             self.work_count = 1
             self.break_count = 1
             self.update_pomodoro_label()
+            self.log_pomodoro(count_edit_time=datetime.now())
     
     def toggle_topmost(self):
         """最前面表示を切り替え"""
@@ -419,8 +450,12 @@ class PomodoroTimer:
         self.config["window"]["size"] = {"width": width, "height": height}
         save_config(self.config)
     
-    def log_pomodoro(self, start_time=None, reset_time=None, interruption_time=None):
-        """ポモドーロの状態をログに記録"""
+    def log_pomodoro(self, start_time=None, reset_time=None, interruption_time=None,
+                     count_edit_time=None):
+        """ポモドーロの状態をログに記録
+        
+        「カウント」は作業・休憩の通し番号、「完了数」はその時点で完了したポモドーロ数。
+        """
         if start_time:
             # タイマー開始時の記録
             timer_type = "work" if self.current_timer == "work" else "break"
@@ -455,8 +490,20 @@ class PomodoroTimer:
                 timer_type,
                 count,
             ]
+        elif count_edit_time:
+            # 完了数を手動で編集・リセットした時の記録
+            row = [
+                count_edit_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "",
+                "",
+                "",
+                "count_edit",
+                self.pomodoro_count,
+            ]
         else:
             return  # 記録する情報がない場合は何もしない
+        
+        row.append(self.pomodoro_count)
         
         try:
             with open(self.csv_file, mode="a", newline="", encoding="shift_jis") as file:
@@ -466,33 +513,47 @@ class PomodoroTimer:
             logger.error(f"ログの書き込みに失敗: {e}")
     
     def get_today_pomodoro_count(self):
-        """当日のポモドーロ回数を取得"""
+        """当日の完了ポモドーロ数を取得"""
         today = datetime.now().strftime("%Y-%m-%d")
-        pomodoro_count = 0
+        completed = 0
+        last_work_number = None  # 旧形式の行で、直前の作業の通し番号
         
         try:
             if not os.path.exists(self.csv_file):
                 return 0
             
-            # CSVファイルを読み込んで最後の行から逆順に処理（効率化）
-            with open(self.csv_file, mode="r", encoding="shift_jis") as file:
-                reader = csv.reader(file)
-                rows = list(reader)
-                # ヘッダーをスキップして最後の行から逆順に処理
-                for row in reversed(rows[1:]):
-                    if row and row[0].startswith(today):
-                        try:
-                            count = int(row[5]) if len(row) > 5 and row[5].strip() else 0
-                            pomodoro_count = max(pomodoro_count, count)
-                            # 今日の最大値が見つかったら終了（最適化）
-                            if count > 0:
-                                break
-                        except (ValueError, IndexError):
-                            logger.warning(f"無効なカウント値を検出: {row[5] if len(row) > 5 else 'N/A'}")
+            with open(self.csv_file, mode="r", newline="", encoding="shift_jis") as file:
+                rows = list(csv.reader(file))
         except Exception as e:
             logger.error(f"ログの読み込みに失敗: {e}")
+            return 0
         
-        return pomodoro_count
+        # ヘッダーをスキップし、古い行から順に最新の完了数を求める
+        for row in rows[1:]:
+            if len(row) < 6 or not row[0].startswith(today):
+                continue
+            try:
+                if len(row) > 6:
+                    completed = int(row[6])
+                    last_work_number = None
+                    continue
+                
+                # 完了数の列がない旧形式は、行の種類ごとにカウントの意味が異なる
+                number = int(row[5])
+                if row[4] == "work":
+                    # 通し番号nの作業は開始・中断しただけで、完了はn-1件
+                    completed = number - 1
+                    last_work_number = number
+                elif row[4] == "break":
+                    # 休憩に入った時点で、直前の作業が完了している
+                    completed = number if last_work_number is None else last_work_number
+                else:
+                    # リセット行には完了数が記録されている
+                    completed = number
+            except ValueError:
+                logger.warning(f"無効なカウント値を検出: {row[5:]}")
+        
+        return max(completed, 0)
 
 def main():
     root = tk.Tk()

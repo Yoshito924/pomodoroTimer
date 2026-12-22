@@ -122,6 +122,11 @@ class TimerSettingsWindow:
             if work_time <= 0 or break_time <= 0 or reminder_interval <= 0:
                 raise ValueError("値は正の整数を入力してください")
 
+            # 通知は1秒に1回までなので、作業時間に収まる回数だけ受け付ける
+            max_reminders = work_time * 60 - 1
+            if reminder_interval > max_reminders:
+                raise ValueError(f"通知回数は{max_reminders}回以下にしてください")
+
             # 設定を更新
             self.config["timer"]["work_time"] = work_time
             self.config["timer"]["break_time"] = break_time
